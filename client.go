@@ -3,7 +3,6 @@ package gosmtp
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"fmt"
 	"net"
 	"net/smtp"
@@ -15,6 +14,12 @@ import (
 // Client is an SMTP email client configured with a Config struct.
 type Client struct {
 	config Config
+}
+
+type preparedMessage struct {
+	envelopeFrom string
+	recipients   []string
+	payload      []byte
 }
 
 // New validates cfg and returns a new SMTP Client.
@@ -42,6 +47,78 @@ func (c *Client) Config() Config {
 	return cfg
 }
 
+// Dial opens an authenticated SMTP session using a background context.
+func (c *Client) Dial() (*Session, error) {
+	return c.DialContext(context.Background())
+}
+
+// DialContext opens and authenticates a reusable SMTP session.
+func (c *Client) DialContext(ctx context.Context) (*Session, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	addr := net.JoinHostPort(c.config.Host, strconv.Itoa(c.config.Port))
+	dialer := &net.Dialer{Timeout: c.config.Timeout}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, wrapCtxError(fmt.Sprintf("gosmtp: failed to dial %s", addr), err, ctx.Err())
+	}
+
+	deadline := computeDeadline(ctx, c.config.Timeout)
+	if !deadline.IsZero() {
+		if err := conn.SetDeadline(deadline); err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("gosmtp: failed to set connection deadline: %w", err)
+		}
+	}
+
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+
+	smtpClient, err := c.openSMTPClient(ctx, conn)
+	if err != nil {
+		stop()
+		_ = conn.Close()
+		return nil, err
+	}
+
+	auth, err := resolveAuth(c.config, smtpClient)
+	if err != nil {
+		stop()
+		_ = smtpClient.Close()
+		_ = conn.Close()
+		return nil, err
+	}
+	if auth != nil {
+		if err := smtpClient.Auth(auth); err != nil {
+			stop()
+			_ = smtpClient.Close()
+			_ = conn.Close()
+			return nil, wrapCtxError("gosmtp: SMTP authentication failed", fmt.Errorf("%w: %w", ErrAuthFailed, err), ctx.Err())
+		}
+	}
+
+	stop()
+	if err := ctx.Err(); err != nil {
+		_ = smtpClient.Close()
+		_ = conn.Close()
+		return nil, err
+	}
+	// Clear the dial deadline so idle sessions are not bound by the handshake deadline.
+	_ = conn.SetDeadline(time.Time{})
+
+	return &Session{
+		client:     c,
+		conn:       conn,
+		smtpClient: smtpClient,
+	}, nil
+}
+
 // Send transmits msg using the client's SMTP configuration.
 func (c *Client) Send(msg *Message) error {
 	return c.SendContext(context.Background(), msg)
@@ -55,102 +132,132 @@ func (c *Client) SendContext(ctx context.Context, msg *Message) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if msg == nil {
-		return errors.New("gosmtp: message is nil")
+
+	prep, err := c.prepareMessage(msg)
+	if err != nil {
+		return err
 	}
 
-	fromRaw := strings.TrimSpace(msg.From)
-	if fromRaw == "" {
-		fromRaw = strings.TrimSpace(c.config.From)
+	if c.config.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.config.Timeout)
+		defer cancel()
 	}
-	if fromRaw == "" {
-		return errors.New("gosmtp: From address is required")
-	}
-	fromEmail, err := extractEmail(fromRaw)
+
+	sess, err := c.DialContext(ctx)
 	if err != nil {
-		return fmt.Errorf("gosmtp: invalid From address: %w", err)
+		return err
+	}
+	if err := sess.sendPreparedContext(ctx, prep); err != nil {
+		sess.abort()
+		return err
+	}
+	if err := sess.Close(); err != nil {
+		return wrapCtxError("gosmtp: QUIT failed", err, ctx.Err())
+	}
+	return nil
+}
+
+// SendBatch transmits multiple messages sequentially over a single SMTP session.
+func (c *Client) SendBatch(ctx context.Context, msgs ...*Message) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(msgs) == 0 {
+		return nil
+	}
+
+	preps := make([]preparedMessage, 0, len(msgs))
+	for _, msg := range msgs {
+		prep, err := c.prepareMessage(msg)
+		if err != nil {
+			return err
+		}
+		preps = append(preps, prep)
+	}
+
+	sess, err := c.DialContext(ctx)
+	if err != nil {
+		return err
+	}
+	for _, prep := range preps {
+		if err := sess.sendPreparedContext(ctx, prep); err != nil {
+			sess.abort()
+			return err
+		}
+	}
+	if err := sess.Close(); err != nil {
+		return wrapCtxError("gosmtp: QUIT failed", err, ctx.Err())
+	}
+	return nil
+}
+
+// Ping verifies connectivity, TLS negotiation, and authentication using an SMTP NOOP command.
+func (c *Client) Ping(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.config.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.config.Timeout)
+		defer cancel()
+	}
+
+	sess, err := c.DialContext(ctx)
+	if err != nil {
+		return err
+	}
+	if err := sess.Noop(); err != nil {
+		sess.abort()
+		return wrapCtxError("gosmtp: NOOP failed", err, ctx.Err())
+	}
+	if err := sess.Close(); err != nil {
+		return wrapCtxError("gosmtp: QUIT failed", err, ctx.Err())
+	}
+	return nil
+}
+
+func (c *Client) prepareMessage(msg *Message) (preparedMessage, error) {
+	if msg == nil {
+		return preparedMessage{}, ErrNilMessage
+	}
+
+	envelopeRaw := strings.TrimSpace(msg.EnvelopeFrom)
+	if envelopeRaw == "" {
+		envelopeRaw = strings.TrimSpace(msg.From)
+	}
+	if envelopeRaw == "" {
+		envelopeRaw = strings.TrimSpace(c.config.From)
+	}
+	if envelopeRaw == "" {
+		return preparedMessage{}, ErrMissingFrom
+	}
+	envelopeFrom, err := extractEmail(envelopeRaw)
+	if err != nil {
+		return preparedMessage{}, fmt.Errorf("gosmtp: invalid From address: %w", err)
 	}
 
 	recipients, err := msg.Recipients()
 	if err != nil {
-		return err
+		return preparedMessage{}, err
 	}
 
 	payload, err := msg.Build(c.config.From, c.config.Encoding, c.config.Charset)
 	if err != nil {
-		return err
+		return preparedMessage{}, err
 	}
 
-	auth, err := buildAuth(c.config)
-	if err != nil {
-		return err
-	}
-
-	addr := net.JoinHostPort(c.config.Host, strconv.Itoa(c.config.Port))
-	dialer := &net.Dialer{Timeout: c.config.Timeout}
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return fmt.Errorf("gosmtp: failed to dial %s: %w", addr, err)
-	}
-
-	deadline := computeDeadline(ctx, c.config.Timeout)
-	if !deadline.IsZero() {
-		if err := conn.SetDeadline(deadline); err != nil {
-			_ = conn.Close()
-			return fmt.Errorf("gosmtp: failed to set connection deadline: %w", err)
-		}
-	}
-
-	// Ensure connection is aborted if ctx is cancelled mid-session.
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-done:
-		}
-	}()
-
-	smtpClient, err := c.openSMTPClient(ctx, conn)
-	if err != nil {
-		_ = conn.Close()
-		return err
-	}
-	defer func() {
-		_ = smtpClient.Close()
-	}()
-
-	if auth != nil {
-		if err := smtpClient.Auth(auth); err != nil {
-			return fmt.Errorf("gosmtp: SMTP authentication failed: %w", err)
-		}
-	}
-
-	if err := smtpClient.Mail(fromEmail); err != nil {
-		return fmt.Errorf("gosmtp: MAIL FROM failed: %w", err)
-	}
-	for _, rcpt := range recipients {
-		if err := smtpClient.Rcpt(rcpt); err != nil {
-			return fmt.Errorf("gosmtp: RCPT TO %q failed: %w", rcpt, err)
-		}
-	}
-
-	w, err := smtpClient.Data()
-	if err != nil {
-		return fmt.Errorf("gosmtp: DATA command failed: %w", err)
-	}
-	if _, err := w.Write(payload); err != nil {
-		return fmt.Errorf("gosmtp: failed to write message body: %w", err)
-	}
-	if err := w.Close(); err != nil {
-		return fmt.Errorf("gosmtp: failed to finalize message data: %w", err)
-	}
-
-	if err := smtpClient.Quit(); err != nil {
-		return fmt.Errorf("gosmtp: QUIT failed: %w", err)
-	}
-	return nil
+	return preparedMessage{
+		envelopeFrom: envelopeFrom,
+		recipients:   recipients,
+		payload:      payload,
+	}, nil
 }
 
 func (c *Client) openSMTPClient(ctx context.Context, conn net.Conn) (*smtp.Client, error) {
@@ -160,52 +267,52 @@ func (c *Client) openSMTPClient(ctx context.Context, conn net.Conn) (*smtp.Clien
 	case EncryptionTLS, EncryptionSSL:
 		tlsConn := tls.Client(conn, tlsCfg)
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			return nil, fmt.Errorf("gosmtp: TLS handshake failed: %w", err)
+			return nil, wrapCtxError("gosmtp: TLS handshake failed", err, ctx.Err())
 		}
 		client, err := smtp.NewClient(tlsConn, c.config.Host)
 		if err != nil {
-			return nil, fmt.Errorf("gosmtp: failed to initialize TLS SMTP client: %w", err)
+			return nil, wrapCtxError("gosmtp: failed to initialize TLS SMTP client", err, ctx.Err())
 		}
 		if err := client.Hello(c.config.LocalName); err != nil {
 			_ = client.Close()
-			return nil, fmt.Errorf("gosmtp: EHLO/HELO failed: %w", err)
+			return nil, wrapCtxError("gosmtp: EHLO/HELO failed", err, ctx.Err())
 		}
 		return client, nil
 
 	case EncryptionSTARTTLS:
-		client, err := smtp.NewClient(conn, c.config.Host)
+		client, err := c.openPlainSMTPClient(ctx, conn)
 		if err != nil {
-			return nil, fmt.Errorf("gosmtp: failed to initialize SMTP client: %w", err)
-		}
-		if err := client.Hello(c.config.LocalName); err != nil {
-			_ = client.Close()
-			return nil, fmt.Errorf("gosmtp: EHLO/HELO failed: %w", err)
+			return nil, err
 		}
 		ok, _ := client.Extension("STARTTLS")
 		if !ok {
 			_ = client.Close()
-			return nil, errors.New("gosmtp: server does not support STARTTLS")
+			return nil, ErrSTARTTLSUnsupported
 		}
 		if err := client.StartTLS(tlsCfg); err != nil {
 			_ = client.Close()
-			return nil, fmt.Errorf("gosmtp: STARTTLS negotiation failed: %w", err)
+			return nil, wrapCtxError("gosmtp: STARTTLS negotiation failed", err, ctx.Err())
 		}
 		return client, nil
 
 	case EncryptionNone:
-		client, err := smtp.NewClient(conn, c.config.Host)
-		if err != nil {
-			return nil, fmt.Errorf("gosmtp: failed to initialize SMTP client: %w", err)
-		}
-		if err := client.Hello(c.config.LocalName); err != nil {
-			_ = client.Close()
-			return nil, fmt.Errorf("gosmtp: EHLO/HELO failed: %w", err)
-		}
-		return client, nil
+		return c.openPlainSMTPClient(ctx, conn)
 
 	default:
-		return nil, fmt.Errorf("gosmtp: unsupported Encryption %q", c.config.Encryption)
+		return nil, fmt.Errorf("%w: unsupported Encryption %q", ErrInvalidConfig, c.config.Encryption)
 	}
+}
+
+func (c *Client) openPlainSMTPClient(ctx context.Context, conn net.Conn) (*smtp.Client, error) {
+	client, err := smtp.NewClient(conn, c.config.Host)
+	if err != nil {
+		return nil, wrapCtxError("gosmtp: failed to initialize SMTP client", err, ctx.Err())
+	}
+	if err := client.Hello(c.config.LocalName); err != nil {
+		_ = client.Close()
+		return nil, wrapCtxError("gosmtp: EHLO/HELO failed", err, ctx.Err())
+	}
+	return client, nil
 }
 
 func computeDeadline(ctx context.Context, timeout time.Duration) time.Time {
@@ -221,3 +328,9 @@ func computeDeadline(ctx context.Context, timeout time.Duration) time.Time {
 	return deadline
 }
 
+func wrapCtxError(prefix string, err, ctxErr error) error {
+	if ctxErr != nil {
+		return fmt.Errorf("%s: %w: %w", prefix, ctxErr, err)
+	}
+	return fmt.Errorf("%s: %w", prefix, err)
+}

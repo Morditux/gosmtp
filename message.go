@@ -1,7 +1,6 @@
 package gosmtp
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -23,21 +22,25 @@ type Attachment struct {
 
 // Message represents an email message to be sent via an SMTP Client.
 type Message struct {
-	From        string
-	To          []string
-	CC          []string
-	CCI         []string
-	BCC         []string
-	ReplyTo     string
-	Subject     string
-	Body        string
-	HTMLBody    string
-	ContentType ContentType
-	Encoding    Encoding
-	Charset     string
-	Headers     map[string]string
-	Attachments []Attachment
-	Date        time.Time
+	From         string
+	EnvelopeFrom string
+	To           []string
+	CC           []string
+	CCI          []string
+	BCC          []string
+	ReplyTo      string
+	Subject      string
+	MessageID    string
+	InReplyTo    string
+	References   []string
+	Body         string
+	HTMLBody     string
+	ContentType  ContentType
+	Encoding     Encoding
+	Charset      string
+	Headers      map[string]string
+	Attachments  []Attachment
+	Date         time.Time
 }
 
 // NewMessage allocates and returns a new empty Message.
@@ -48,6 +51,12 @@ func NewMessage() *Message {
 // SetFrom sets the sender address for the message.
 func (m *Message) SetFrom(from string) *Message {
 	m.From = from
+	return m
+}
+
+// SetEnvelopeFrom sets the SMTP MAIL FROM address independently of the MIME From header.
+func (m *Message) SetEnvelopeFrom(addr string) *Message {
+	m.EnvelopeFrom = addr
 	return m
 }
 
@@ -99,15 +108,61 @@ func (m *Message) SetBCC(addrs ...string) *Message {
 	return m
 }
 
-// SetReplyTo sets the Reply-To header address.
+// SetReplyTo sets the Reply-To header address (or comma-separated addresses).
 func (m *Message) SetReplyTo(addr string) *Message {
 	m.ReplyTo = addr
+	return m
+}
+
+// AddReplyTo appends one or more Reply-To addresses.
+func (m *Message) AddReplyTo(addrs ...string) *Message {
+	for _, addr := range addrs {
+		trimmed := strings.TrimSpace(addr)
+		if trimmed == "" {
+			continue
+		}
+		if strings.TrimSpace(m.ReplyTo) == "" {
+			m.ReplyTo = trimmed
+		} else {
+			m.ReplyTo += ", " + trimmed
+		}
+	}
 	return m
 }
 
 // SetSubject sets the message subject.
 func (m *Message) SetSubject(subject string) *Message {
 	m.Subject = subject
+	return m
+}
+
+// SetMessageID sets a custom Message-ID header value. When empty, Build generates one automatically.
+func (m *Message) SetMessageID(id string) *Message {
+	m.MessageID = id
+	return m
+}
+
+// SetInReplyTo sets the In-Reply-To header value for email threading.
+func (m *Message) SetInReplyTo(id string) *Message {
+	m.InReplyTo = id
+	return m
+}
+
+// SetReferences replaces the References header message IDs for email threading.
+func (m *Message) SetReferences(ids ...string) *Message {
+	m.References = append([]string(nil), ids...)
+	return m
+}
+
+// AddReferences appends message IDs to the References header.
+func (m *Message) AddReferences(ids ...string) *Message {
+	m.References = append(m.References, ids...)
+	return m
+}
+
+// SetDate sets the Date header timestamp.
+func (m *Message) SetDate(t time.Time) *Message {
+	m.Date = t
 	return m
 }
 
@@ -152,16 +207,25 @@ func (m *Message) SetHeader(key, value string) *Message {
 
 // AttachFile reads a file from disk and attaches it to the message.
 func (m *Message) AttachFile(path string) error {
+	return m.attachFile(path, false, "")
+}
+
+// AttachInlineFile reads a file from disk and attaches it as an inline part with Content-ID.
+func (m *Message) AttachInlineFile(path string, contentID string) error {
+	return m.attachFile(path, true, contentID)
+}
+
+func (m *Message) attachFile(path string, inline bool, contentID string) error {
 	if strings.TrimSpace(path) == "" {
-		return errors.New("gosmtp: attachment file path is empty")
+		return fmt.Errorf("%w: attachment file path is empty", ErrInvalidAttachment)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return fmt.Errorf("gosmtp: failed to read attachment %q: %w", path, err)
+		return fmt.Errorf("%w: failed to read attachment %q: %w", ErrInvalidAttachment, path, err)
 	}
 	filename := filepath.Base(path)
 	ct := detectAttachmentContentType(filename, data)
-	return m.Attach(filename, data, ct)
+	return m.addAttachment(filename, data, ct, inline, contentID)
 }
 
 // Attach adds an in-memory attachment to the message.
@@ -171,14 +235,7 @@ func (m *Message) Attach(filename string, data []byte, contentType string) error
 
 // AttachReader reads all bytes from r and attaches them to the message.
 func (m *Message) AttachReader(filename string, r io.Reader, contentType string) error {
-	if r == nil {
-		return errors.New("gosmtp: attachment reader is nil")
-	}
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return fmt.Errorf("gosmtp: failed to read attachment %q: %w", filename, err)
-	}
-	return m.Attach(filename, data, contentType)
+	return m.attachReader(filename, r, contentType, false, "")
 }
 
 // AttachInline adds an inline attachment (e.g., an embedded image referenced by Content-ID).
@@ -186,25 +243,55 @@ func (m *Message) AttachInline(filename string, data []byte, contentType string,
 	return m.addAttachment(filename, data, contentType, true, contentID)
 }
 
+// AttachInlineReader reads all bytes from r and attaches them as an inline part with Content-ID.
+func (m *Message) AttachInlineReader(filename string, r io.Reader, contentType string, contentID string) error {
+	return m.attachReader(filename, r, contentType, true, contentID)
+}
+
+func (m *Message) attachReader(filename string, r io.Reader, contentType string, inline bool, contentID string) error {
+	if r == nil {
+		return fmt.Errorf("%w: attachment reader is nil", ErrInvalidAttachment)
+	}
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return fmt.Errorf("%w: failed to read attachment %q: %w", ErrInvalidAttachment, filename, err)
+	}
+	return m.addAttachment(filename, data, contentType, inline, contentID)
+}
+
 func (m *Message) addAttachment(filename string, data []byte, contentType string, inline bool, contentID string) error {
+	if containsControlChar(filename) {
+		return fmt.Errorf("%w: %w: attachment filename must not contain control characters", ErrInvalidAttachment, ErrHeaderInjection)
+	}
 	filename = strings.TrimSpace(filename)
 	if filename == "" {
-		return errors.New("gosmtp: attachment filename is required")
+		return fmt.Errorf("%w: attachment filename is required", ErrInvalidAttachment)
 	}
-	if containsCRLF(filename) {
-		return errors.New("gosmtp: attachment filename must not contain CR or LF")
+
+	if containsControlChar(contentType) {
+		return fmt.Errorf("%w: %w: attachment content type must not contain control characters", ErrInvalidAttachment, ErrHeaderInjection)
 	}
 	contentType = strings.TrimSpace(contentType)
-	if containsCRLF(contentType) {
-		return errors.New("gosmtp: attachment content type must not contain CR or LF")
-	}
-	contentID = strings.TrimSpace(contentID)
-	if containsCRLF(contentID) {
-		return errors.New("gosmtp: attachment content ID must not contain CR or LF")
-	}
-	if contentType == "" {
+	if contentType != "" {
+		if _, _, err := mime.ParseMediaType(contentType); err != nil {
+			return fmt.Errorf("%w: invalid attachment content type %q: %w", ErrInvalidAttachment, contentType, err)
+		}
+	} else {
 		contentType = detectAttachmentContentType(filename, data)
 	}
+
+	if containsControlChar(contentID) {
+		return fmt.Errorf("%w: %w: attachment content ID must not contain control characters", ErrInvalidAttachment, ErrHeaderInjection)
+	}
+	contentID = strings.TrimSpace(contentID)
+	if contentID != "" {
+		trimmedCID := strings.TrimSpace(strings.Trim(contentID, "<>"))
+		if trimmedCID == "" || strings.ContainsAny(trimmedCID, " \t<>") {
+			return fmt.Errorf("%w: invalid attachment content ID %q", ErrInvalidAttachment, contentID)
+		}
+		contentID = trimmedCID
+	}
+
 	copied := make([]byte, len(data))
 	copy(copied, data)
 
@@ -229,4 +316,3 @@ func detectAttachmentContentType(filename string, data []byte) string {
 	}
 	return "application/octet-stream"
 }
-

@@ -2,9 +2,11 @@ package gosmtp
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/base64"
-	"errors"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"mime"
 	"mime/multipart"
 	"mime/quotedprintable"
@@ -15,24 +17,52 @@ import (
 	"time"
 )
 
-func containsCRLF(s string) bool {
-	return strings.ContainsAny(s, "\r\n")
+func containsControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func containsHeaderValueControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if (s[i] < 0x20 && s[i] != '\t') || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// isValidHeaderName checks RFC 5322 field-name syntax (1*ftext: printable ASCII 33..126 except ':').
+func isValidHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		b := name[i]
+		if b < 33 || b > 126 || b == ':' {
+			return false
+		}
+	}
+	return true
 }
 
 func extractEmail(addr string) (string, error) {
-	if containsCRLF(addr) {
-		return "", errors.New("gosmtp: address must not contain CR or LF")
+	if containsControlChar(addr) {
+		return "", fmt.Errorf("%w: %w: address must not contain control characters", ErrInvalidAddress, ErrHeaderInjection)
 	}
 	addr = strings.TrimSpace(addr)
 	if addr == "" {
-		return "", errors.New("gosmtp: address is empty")
+		return "", fmt.Errorf("%w: address is empty", ErrInvalidAddress)
 	}
 	parsed, err := mail.ParseAddress(addr)
 	if err != nil {
-		return "", fmt.Errorf("gosmtp: invalid email address %q: %w", addr, err)
+		return "", fmt.Errorf("%w %q: %w", ErrInvalidAddress, addr, err)
 	}
-	if containsCRLF(parsed.Address) {
-		return "", errors.New("gosmtp: parsed address must not contain CR or LF")
+	if containsControlChar(parsed.Address) {
+		return "", fmt.Errorf("%w: %w: parsed address must not contain control characters", ErrInvalidAddress, ErrHeaderInjection)
 	}
 	return parsed.Address, nil
 }
@@ -46,28 +76,32 @@ func hasNonASCII(s string) bool {
 	return false
 }
 
-func formatAddress(addr string, encoding Encoding, charset string) (string, error) {
-	if containsCRLF(addr) {
-		return "", errors.New("gosmtp: address must not contain CR or LF")
+func formatParsedAddress(parsed *mail.Address, encoding Encoding) string {
+	if parsed.Name != "" && hasNonASCII(parsed.Name) {
+		return fmt.Sprintf("%s <%s>", encodeHeaderValue(parsed.Name, encoding), parsed.Address)
+	}
+	return parsed.String()
+}
+
+func formatAddress(addr string, encoding Encoding) (string, error) {
+	if containsControlChar(addr) {
+		return "", fmt.Errorf("%w: %w: address must not contain control characters", ErrInvalidAddress, ErrHeaderInjection)
 	}
 	addr = strings.TrimSpace(addr)
 	if addr == "" {
-		return "", errors.New("gosmtp: address is empty")
+		return "", fmt.Errorf("%w: address is empty", ErrInvalidAddress)
 	}
 	parsed, err := mail.ParseAddress(addr)
 	if err != nil {
-		return "", fmt.Errorf("gosmtp: invalid email address %q: %w", addr, err)
+		return "", fmt.Errorf("%w %q: %w", ErrInvalidAddress, addr, err)
 	}
-	if parsed.Name != "" && hasNonASCII(parsed.Name) {
-		return fmt.Sprintf("%s <%s>", encodeHeaderSubject(parsed.Name, encoding, charset), parsed.Address), nil
-	}
-	return parsed.String(), nil
+	return formatParsedAddress(parsed, encoding), nil
 }
 
-func formatAddressList(addrs []string, encoding Encoding, charset string) (string, error) {
+func formatAddressList(addrs []string, encoding Encoding) (string, error) {
 	formatted := make([]string, 0, len(addrs))
 	for _, addr := range addrs {
-		f, err := formatAddress(addr, encoding, charset)
+		f, err := formatAddress(addr, encoding)
 		if err != nil {
 			return "", err
 		}
@@ -76,10 +110,25 @@ func formatAddressList(addrs []string, encoding Encoding, charset string) (strin
 	return strings.Join(formatted, ", "), nil
 }
 
+func formatReplyToList(replyTo string, encoding Encoding) (string, error) {
+	if containsControlChar(replyTo) {
+		return "", fmt.Errorf("%w: %w: Reply-To must not contain control characters", ErrInvalidAddress, ErrHeaderInjection)
+	}
+	addrs, err := mail.ParseAddressList(replyTo)
+	if err != nil {
+		return "", fmt.Errorf("%w %q: %w", ErrInvalidAddress, replyTo, err)
+	}
+	formatted := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		formatted = append(formatted, formatParsedAddress(a, encoding))
+	}
+	return strings.Join(formatted, ", "), nil
+}
+
 // Recipients returns the deduplicated list of raw email addresses from To, CC, CCI, and BCC.
 func (m *Message) Recipients() ([]string, error) {
 	if m == nil {
-		return nil, errors.New("gosmtp: message is nil")
+		return nil, ErrNilMessage
 	}
 	all := make([]string, 0, len(m.To)+len(m.CC)+len(m.CCI)+len(m.BCC))
 	all = append(all, m.To...)
@@ -102,7 +151,7 @@ func (m *Message) Recipients() ([]string, error) {
 		recipients = append(recipients, email)
 	}
 	if len(recipients) == 0 {
-		return nil, errors.New("gosmtp: at least one recipient (To, CC, CCI, or BCC) is required")
+		return nil, ErrNoRecipients
 	}
 	return recipients, nil
 }
@@ -111,7 +160,7 @@ func (m *Message) Recipients() ([]string, error) {
 // CCI and BCC recipients are validated but strictly excluded from MIME headers.
 func (m *Message) Build(defaultFrom string, defaultEncoding Encoding, defaultCharset string) ([]byte, error) {
 	if m == nil {
-		return nil, errors.New("gosmtp: message is nil")
+		return nil, ErrNilMessage
 	}
 
 	fromRaw := strings.TrimSpace(m.From)
@@ -119,7 +168,7 @@ func (m *Message) Build(defaultFrom string, defaultEncoding Encoding, defaultCha
 		fromRaw = strings.TrimSpace(defaultFrom)
 	}
 	if fromRaw == "" {
-		return nil, errors.New("gosmtp: From address is required")
+		return nil, ErrMissingFrom
 	}
 
 	if _, err := m.Recipients(); err != nil {
@@ -136,9 +185,12 @@ func (m *Message) Build(defaultFrom string, defaultEncoding Encoding, defaultCha
 	switch encoding {
 	case EncodingQuotedPrintable, EncodingBase64, Encoding8Bit, Encoding7Bit:
 	default:
-		return nil, fmt.Errorf("gosmtp: invalid Encoding %q", encoding)
+		return nil, fmt.Errorf("%w: %q", ErrInvalidEncoding, encoding)
 	}
 
+	if containsControlChar(m.Charset) || containsControlChar(defaultCharset) {
+		return nil, fmt.Errorf("%w: Charset must not contain control characters", ErrHeaderInjection)
+	}
 	charset := strings.TrimSpace(m.Charset)
 	if charset == "" {
 		charset = strings.TrimSpace(defaultCharset)
@@ -146,17 +198,50 @@ func (m *Message) Build(defaultFrom string, defaultEncoding Encoding, defaultCha
 	if charset == "" {
 		charset = "UTF-8"
 	}
-	if containsCRLF(charset) {
-		return nil, errors.New("gosmtp: Charset must not contain CR or LF")
+	if strings.ContainsAny(charset, " \t") {
+		return nil, fmt.Errorf("%w: Charset must not contain whitespace", ErrHeaderInjection)
 	}
 
-	fromFormatted, err := formatAddress(fromRaw, encoding, charset)
+	fromEmail, err := extractEmail(fromRaw)
+	if err != nil {
+		return nil, fmt.Errorf("gosmtp: invalid From address: %w", err)
+	}
+	fromFormatted, err := formatAddress(fromRaw, encoding)
 	if err != nil {
 		return nil, fmt.Errorf("gosmtp: invalid From address: %w", err)
 	}
 
-	if containsCRLF(m.Subject) {
-		return nil, errors.New("gosmtp: Subject must not contain CR or LF")
+	if containsHeaderValueControlChar(m.Subject) {
+		return nil, fmt.Errorf("%w: Subject must not contain control characters", ErrHeaderInjection)
+	}
+
+	var messageID string
+	if strings.TrimSpace(m.MessageID) != "" {
+		messageID, err = normalizeMessageID(m.MessageID)
+		if err != nil {
+			return nil, fmt.Errorf("gosmtp: invalid MessageID: %w", err)
+		}
+	} else {
+		messageID, err = generateMessageID(fromEmail)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var inReplyTo string
+	if strings.TrimSpace(m.InReplyTo) != "" {
+		inReplyTo, err = normalizeMessageID(m.InReplyTo)
+		if err != nil {
+			return nil, fmt.Errorf("gosmtp: invalid InReplyTo: %w", err)
+		}
+	}
+
+	var references string
+	if len(m.References) > 0 {
+		references, err = formatReferences(m.References)
+		if err != nil {
+			return nil, fmt.Errorf("gosmtp: invalid References: %w", err)
+		}
 	}
 
 	var buf bytes.Buffer
@@ -166,31 +251,38 @@ func (m *Message) Build(defaultFrom string, defaultEncoding Encoding, defaultCha
 		date = time.Now()
 	}
 	writeHeader(&buf, "Date", date.Format(time.RFC1123Z))
+	writeHeader(&buf, "Message-ID", messageID)
 	writeHeader(&buf, "From", fromFormatted)
 
 	if len(m.To) > 0 {
-		toHeader, err := formatAddressList(m.To, encoding, charset)
+		toHeader, err := formatAddressList(m.To, encoding)
 		if err != nil {
 			return nil, fmt.Errorf("gosmtp: invalid To address: %w", err)
 		}
 		writeHeader(&buf, "To", toHeader)
 	}
 	if len(m.CC) > 0 {
-		ccHeader, err := formatAddressList(m.CC, encoding, charset)
+		ccHeader, err := formatAddressList(m.CC, encoding)
 		if err != nil {
 			return nil, fmt.Errorf("gosmtp: invalid CC address: %w", err)
 		}
 		writeHeader(&buf, "Cc", ccHeader)
 	}
 	if strings.TrimSpace(m.ReplyTo) != "" {
-		replyToFormatted, err := formatAddress(m.ReplyTo, encoding, charset)
+		replyToFormatted, err := formatReplyToList(m.ReplyTo, encoding)
 		if err != nil {
 			return nil, fmt.Errorf("gosmtp: invalid ReplyTo address: %w", err)
 		}
 		writeHeader(&buf, "Reply-To", replyToFormatted)
 	}
+	if inReplyTo != "" {
+		writeHeader(&buf, "In-Reply-To", inReplyTo)
+	}
+	if references != "" {
+		writeHeader(&buf, "References", references)
+	}
 
-	writeHeader(&buf, "Subject", encodeHeaderSubject(m.Subject, encoding, charset))
+	writeHeader(&buf, "Subject", encodeHeaderSubject(m.Subject, encoding))
 	writeHeader(&buf, "MIME-Version", "1.0")
 
 	if len(m.Headers) > 0 {
@@ -199,44 +291,88 @@ func (m *Message) Build(defaultFrom string, defaultEncoding Encoding, defaultCha
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
+		seenHeaders := make(map[string]struct{}, len(keys))
 		for _, k := range keys {
 			v := m.Headers[k]
 			if err := validateCustomHeader(k, v); err != nil {
 				return nil, err
 			}
+			lowerK := strings.ToLower(k)
+			if _, dup := seenHeaders[lowerK]; dup {
+				return nil, fmt.Errorf("%w: duplicate custom header %q", ErrHeaderInjection, k)
+			}
+			seenHeaders[lowerK] = struct{}{}
+			if hasNonASCII(v) {
+				v = encodeHeaderValue(v, encoding)
+			}
 			writeHeader(&buf, k, v)
 		}
 	}
 
-	if len(m.Attachments) > 0 {
-		if err := m.writeMixedBody(&buf, encoding, charset); err != nil {
-			return nil, err
-		}
-	} else {
-		if err := m.writeBodyOnly(&buf, encoding, charset); err != nil {
-			return nil, err
-		}
+	if err := m.writeBody(&buf, encoding, charset); err != nil {
+		return nil, err
 	}
 
 	return buf.Bytes(), nil
 }
 
+func normalizeMessageID(raw string) (string, error) {
+	if containsControlChar(raw) {
+		return "", fmt.Errorf("%w: message ID must not contain control characters", ErrHeaderInjection)
+	}
+	id := strings.TrimSpace(raw)
+	if strings.ContainsAny(id, " \t") {
+		return "", fmt.Errorf("%w: message ID must not contain whitespace", ErrHeaderInjection)
+	}
+	inner := strings.TrimSpace(strings.Trim(id, "<>"))
+	if inner == "" || strings.ContainsAny(inner, "<>") {
+		return "", fmt.Errorf("%w: malformed message ID %q", ErrInvalidAddress, raw)
+	}
+	return "<" + inner + ">", nil
+}
+
+func generateMessageID(fromEmail string) (string, error) {
+	var rnd [16]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return "", fmt.Errorf("gosmtp: failed to generate Message-ID: %w", err)
+	}
+	domain := "localhost"
+	if at := strings.LastIndexByte(fromEmail, '@'); at >= 0 && at+1 < len(fromEmail) {
+		cand := strings.TrimSpace(fromEmail[at+1:])
+		if cand != "" && !containsControlChar(cand) && !strings.ContainsAny(cand, " \t<>") {
+			domain = cand
+		}
+	}
+	return fmt.Sprintf("<%s@%s>", hex.EncodeToString(rnd[:]), domain), nil
+}
+
+func formatReferences(refs []string) (string, error) {
+	formatted := make([]string, 0, len(refs))
+	for _, r := range refs {
+		if strings.TrimSpace(r) == "" {
+			continue
+		}
+		norm, err := normalizeMessageID(r)
+		if err != nil {
+			return "", err
+		}
+		formatted = append(formatted, norm)
+	}
+	return strings.Join(formatted, " "), nil
+}
+
 func validateCustomHeader(key, value string) error {
-	trimmedKey := strings.TrimSpace(key)
-	if trimmedKey == "" {
-		return errors.New("gosmtp: custom header key cannot be empty")
+	if !isValidHeaderName(key) {
+		return fmt.Errorf("%w: invalid custom header key %q", ErrHeaderInjection, key)
 	}
-	if containsCRLF(key) || strings.Contains(key, ":") {
-		return fmt.Errorf("gosmtp: invalid custom header key %q", key)
+	if containsHeaderValueControlChar(value) {
+		return fmt.Errorf("%w: custom header %q value must not contain control characters", ErrHeaderInjection, key)
 	}
-	if containsCRLF(value) {
-		return fmt.Errorf("gosmtp: custom header %q value must not contain CR or LF", key)
-	}
-	switch strings.ToLower(trimmedKey) {
+	switch strings.ToLower(key) {
 	case "bcc", "cci":
-		return fmt.Errorf("gosmtp: header %q is not allowed in custom headers; use Message.CCI or Message.BCC", key)
-	case "date", "from", "to", "cc", "reply-to", "subject", "mime-version", "content-type", "content-transfer-encoding":
-		return fmt.Errorf("gosmtp: reserved header %q cannot be overridden via Message.Headers", key)
+		return fmt.Errorf("%w: header %q is not allowed in custom headers; use Message.CCI or Message.BCC", ErrHeaderInjection, key)
+	case "date", "from", "to", "cc", "reply-to", "subject", "message-id", "in-reply-to", "references", "mime-version", "content-type", "content-transfer-encoding":
+		return fmt.Errorf("%w: reserved header %q cannot be overridden via Message.Headers", ErrHeaderInjection, key)
 	}
 	return nil
 }
@@ -246,37 +382,13 @@ func (m *Message) resolveSingleContentType() (ContentType, error) {
 	if ct == "" {
 		return ContentTypeTextPlain, nil
 	}
-	switch ct {
-	case ContentTypeTextPlain, ContentTypeTextHTML:
-		return ct, nil
-	default:
-		if containsCRLF(string(ct)) {
-			return "", errors.New("gosmtp: ContentType must not contain CR or LF")
-		}
-		return ct, nil
+	if containsControlChar(string(ct)) {
+		return "", fmt.Errorf("%w: ContentType must not contain control characters", ErrHeaderInjection)
 	}
-}
-
-func (m *Message) writeBodyOnly(buf *bytes.Buffer, encoding Encoding, charset string) error {
-	if m.Body != "" && m.HTMLBody != "" {
-		return m.writeAlternativePart(buf, encoding, charset)
+	if _, _, err := mime.ParseMediaType(string(ct)); err != nil {
+		return "", fmt.Errorf("%w: invalid ContentType %q: %w", ErrInvalidConfig, ct, err)
 	}
-
-	contentType, bodyText, err := m.singleBodyParams()
-	if err != nil {
-		return err
-	}
-
-	encodedBody, err := encodeBody([]byte(bodyText), encoding)
-	if err != nil {
-		return err
-	}
-
-	writeHeader(buf, "Content-Type", fmt.Sprintf("%s; charset=%q", contentType, charset))
-	writeHeader(buf, "Content-Transfer-Encoding", string(encoding))
-	buf.WriteString("\r\n")
-	buf.Write(encodedBody)
-	return nil
+	return ct, nil
 }
 
 func (m *Message) singleBodyParams() (ContentType, string, error) {
@@ -290,57 +402,160 @@ func (m *Message) singleBodyParams() (ContentType, string, error) {
 	return ct, m.Body, nil
 }
 
-func (m *Message) writeAlternativePart(buf *bytes.Buffer, encoding Encoding, charset string) error {
-	var altBuf bytes.Buffer
-	altWriter := multipart.NewWriter(&altBuf)
+func formatBodyContentType(mediaType, charset string) (string, error) {
+	mt, params, err := mime.ParseMediaType(mediaType)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid ContentType %q: %w", ErrInvalidConfig, mediaType, err)
+	}
+	if params == nil {
+		params = make(map[string]string)
+	}
+	params["charset"] = charset
+	formatted := mime.FormatMediaType(mt, params)
+	if formatted == "" {
+		return "", fmt.Errorf("%w: failed to format ContentType %q with charset %q", ErrInvalidConfig, mediaType, charset)
+	}
+	return formatted, nil
+}
 
-	writeHeader(buf, "Content-Type", fmt.Sprintf("multipart/alternative; boundary=%q", altWriter.Boundary()))
+func (m *Message) partitionAttachments() (regular []Attachment, inline []Attachment) {
+	for _, att := range m.Attachments {
+		if att.Inline {
+			inline = append(inline, att)
+		} else {
+			regular = append(regular, att)
+		}
+	}
+	return regular, inline
+}
+
+func (m *Message) writeBody(buf *bytes.Buffer, encoding Encoding, charset string) error {
+	regular, inline := m.partitionAttachments()
+	hasBothBodies := m.Body != "" && m.HTMLBody != ""
+
+	switch {
+	case len(regular) == 0 && len(inline) == 0:
+		if hasBothBodies {
+			return m.writeAlternativePart(buf, encoding, charset)
+		}
+		return m.writeSingleBody(buf, encoding, charset)
+
+	case len(regular) == 0 && len(inline) > 0:
+		if hasBothBodies {
+			return m.writeAlternativeWithRelated(buf, encoding, charset, inline)
+		}
+		return m.writeRelatedBody(buf, encoding, charset, inline)
+
+	default:
+		return m.writeMixedBody(buf, encoding, charset, regular, inline)
+	}
+}
+
+func (m *Message) writeSingleBody(buf *bytes.Buffer, encoding Encoding, charset string) error {
+	contentType, bodyText, err := m.singleBodyParams()
+	if err != nil {
+		return err
+	}
+	ctHeader, err := formatBodyContentType(string(contentType), charset)
+	if err != nil {
+		return err
+	}
+	encodedBody, err := encodeBody([]byte(bodyText), encoding)
+	if err != nil {
+		return err
+	}
+
+	writeHeader(buf, "Content-Type", ctHeader)
+	writeHeader(buf, "Content-Transfer-Encoding", string(encoding))
+	buf.WriteString("\r\n")
+	buf.Write(encodedBody)
+	return nil
+}
+
+func newRandomBoundary() string {
+	return multipart.NewWriter(io.Discard).Boundary()
+}
+
+func formatMultipartHeader(subType string, params map[string]string) string {
+	return mime.FormatMediaType("multipart/"+subType, params)
+}
+
+func (m *Message) writeAlternativePart(buf *bytes.Buffer, encoding Encoding, charset string) error {
+	mw := multipart.NewWriter(buf)
+	writeHeader(buf, "Content-Type", formatMultipartHeader("alternative", map[string]string{"boundary": mw.Boundary()}))
+	buf.WriteString("\r\n")
+
+	if err := writeTextMIMEPart(mw, string(ContentTypeTextPlain), charset, encoding, m.Body); err != nil {
+		return err
+	}
+	if err := writeTextMIMEPart(mw, string(ContentTypeTextHTML), charset, encoding, m.HTMLBody); err != nil {
+		return err
+	}
+	return mw.Close()
+}
+
+func (m *Message) writeAlternativeWithRelated(buf *bytes.Buffer, encoding Encoding, charset string, inline []Attachment) error {
+	altWriter := multipart.NewWriter(buf)
+	writeHeader(buf, "Content-Type", formatMultipartHeader("alternative", map[string]string{"boundary": altWriter.Boundary()}))
 	buf.WriteString("\r\n")
 
 	if err := writeTextMIMEPart(altWriter, string(ContentTypeTextPlain), charset, encoding, m.Body); err != nil {
 		return err
 	}
-	if err := writeTextMIMEPart(altWriter, string(ContentTypeTextHTML), charset, encoding, m.HTMLBody); err != nil {
+	if err := writeNestedRelatedPart(altWriter, string(ContentTypeTextHTML), charset, encoding, m.HTMLBody, inline); err != nil {
 		return err
 	}
-	if err := altWriter.Close(); err != nil {
-		return err
-	}
-
-	buf.Write(altBuf.Bytes())
-	return nil
+	return altWriter.Close()
 }
 
-func (m *Message) writeMixedBody(buf *bytes.Buffer, encoding Encoding, charset string) error {
-	var mixedBuf bytes.Buffer
-	mixedWriter := multipart.NewWriter(&mixedBuf)
+func (m *Message) writeRelatedBody(buf *bytes.Buffer, encoding Encoding, charset string, inline []Attachment) error {
+	contentType, bodyText, err := m.singleBodyParams()
+	if err != nil {
+		return err
+	}
 
-	writeHeader(buf, "Content-Type", fmt.Sprintf("multipart/mixed; boundary=%q", mixedWriter.Boundary()))
+	relWriter := multipart.NewWriter(buf)
+	writeHeader(buf, "Content-Type", formatMultipartHeader("related", map[string]string{
+		"boundary": relWriter.Boundary(),
+		"type":     string(contentType),
+	}))
 	buf.WriteString("\r\n")
 
-	if m.Body != "" && m.HTMLBody != "" {
-		var altBuf bytes.Buffer
-		altWriter := multipart.NewWriter(&altBuf)
-		if err := writeTextMIMEPart(altWriter, string(ContentTypeTextPlain), charset, encoding, m.Body); err != nil {
+	if err := writeTextMIMEPart(relWriter, string(contentType), charset, encoding, bodyText); err != nil {
+		return err
+	}
+	for _, att := range inline {
+		if err := writeAttachmentPart(relWriter, att); err != nil {
 			return err
 		}
-		if err := writeTextMIMEPart(altWriter, string(ContentTypeTextHTML), charset, encoding, m.HTMLBody); err != nil {
-			return err
-		}
-		if err := altWriter.Close(); err != nil {
-			return err
-		}
+	}
+	return relWriter.Close()
+}
 
-		h := make(textproto.MIMEHeader)
-		h.Set("Content-Type", fmt.Sprintf("multipart/alternative; boundary=%q", altWriter.Boundary()))
-		pw, err := mixedWriter.CreatePart(h)
+func (m *Message) writeMixedBody(buf *bytes.Buffer, encoding Encoding, charset string, regular, inline []Attachment) error {
+	mixedWriter := multipart.NewWriter(buf)
+	writeHeader(buf, "Content-Type", formatMultipartHeader("mixed", map[string]string{"boundary": mixedWriter.Boundary()}))
+	buf.WriteString("\r\n")
+
+	hasBothBodies := m.Body != "" && m.HTMLBody != ""
+	switch {
+	case hasBothBodies && len(inline) > 0:
+		if err := writeNestedAlternativeWithRelated(mixedWriter, charset, encoding, m.Body, m.HTMLBody, inline); err != nil {
+			return err
+		}
+	case hasBothBodies:
+		if err := writeNestedAlternative(mixedWriter, charset, encoding, m.Body, m.HTMLBody); err != nil {
+			return err
+		}
+	case len(inline) > 0:
+		contentType, bodyText, err := m.singleBodyParams()
 		if err != nil {
 			return err
 		}
-		if _, err := pw.Write(altBuf.Bytes()); err != nil {
+		if err := writeNestedRelatedPart(mixedWriter, string(contentType), charset, encoding, bodyText, inline); err != nil {
 			return err
 		}
-	} else {
+	default:
 		contentType, bodyText, err := m.singleBodyParams()
 		if err != nil {
 			return err
@@ -350,26 +565,93 @@ func (m *Message) writeMixedBody(buf *bytes.Buffer, encoding Encoding, charset s
 		}
 	}
 
-	for _, att := range m.Attachments {
+	for _, att := range regular {
 		if err := writeAttachmentPart(mixedWriter, att); err != nil {
 			return err
 		}
 	}
+	return mixedWriter.Close()
+}
 
-	if err := mixedWriter.Close(); err != nil {
+func writeNestedAlternative(parent *multipart.Writer, charset string, encoding Encoding, plainBody, htmlBody string) error {
+	boundary := newRandomBoundary()
+	h := make(textproto.MIMEHeader)
+	h.Set("Content-Type", formatMultipartHeader("alternative", map[string]string{"boundary": boundary}))
+	pw, err := parent.CreatePart(h)
+	if err != nil {
 		return err
 	}
-	buf.Write(mixedBuf.Bytes())
-	return nil
+	altWriter := multipart.NewWriter(pw)
+	if err := altWriter.SetBoundary(boundary); err != nil {
+		return err
+	}
+	if err := writeTextMIMEPart(altWriter, string(ContentTypeTextPlain), charset, encoding, plainBody); err != nil {
+		return err
+	}
+	if err := writeTextMIMEPart(altWriter, string(ContentTypeTextHTML), charset, encoding, htmlBody); err != nil {
+		return err
+	}
+	return altWriter.Close()
+}
+
+func writeNestedAlternativeWithRelated(parent *multipart.Writer, charset string, encoding Encoding, plainBody, htmlBody string, inline []Attachment) error {
+	boundary := newRandomBoundary()
+	h := make(textproto.MIMEHeader)
+	h.Set("Content-Type", formatMultipartHeader("alternative", map[string]string{"boundary": boundary}))
+	pw, err := parent.CreatePart(h)
+	if err != nil {
+		return err
+	}
+	altWriter := multipart.NewWriter(pw)
+	if err := altWriter.SetBoundary(boundary); err != nil {
+		return err
+	}
+	if err := writeTextMIMEPart(altWriter, string(ContentTypeTextPlain), charset, encoding, plainBody); err != nil {
+		return err
+	}
+	if err := writeNestedRelatedPart(altWriter, string(ContentTypeTextHTML), charset, encoding, htmlBody, inline); err != nil {
+		return err
+	}
+	return altWriter.Close()
+}
+
+func writeNestedRelatedPart(parent *multipart.Writer, mediaType, charset string, encoding Encoding, body string, inline []Attachment) error {
+	boundary := newRandomBoundary()
+	h := make(textproto.MIMEHeader)
+	h.Set("Content-Type", formatMultipartHeader("related", map[string]string{
+		"boundary": boundary,
+		"type":     mediaType,
+	}))
+	pw, err := parent.CreatePart(h)
+	if err != nil {
+		return err
+	}
+	relWriter := multipart.NewWriter(pw)
+	if err := relWriter.SetBoundary(boundary); err != nil {
+		return err
+	}
+	if err := writeTextMIMEPart(relWriter, mediaType, charset, encoding, body); err != nil {
+		return err
+	}
+	for _, att := range inline {
+		if err := writeAttachmentPart(relWriter, att); err != nil {
+			return err
+		}
+	}
+	return relWriter.Close()
 }
 
 func writeTextMIMEPart(mw *multipart.Writer, mediaType, charset string, encoding Encoding, body string) error {
+	ctHeader, err := formatBodyContentType(mediaType, charset)
+	if err != nil {
+		return err
+	}
 	encodedBody, err := encodeBody([]byte(body), encoding)
 	if err != nil {
 		return err
 	}
 	h := make(textproto.MIMEHeader)
-	h.Set("Content-Type", fmt.Sprintf("%s; charset=%q", mediaType, charset))
+	h.Set("Content-Type", ctHeader)
 	h.Set("Content-Transfer-Encoding", string(encoding))
 	pw, err := mw.CreatePart(h)
 	if err != nil {
@@ -380,11 +662,11 @@ func writeTextMIMEPart(mw *multipart.Writer, mediaType, charset string, encoding
 }
 
 func writeAttachmentPart(mw *multipart.Writer, att Attachment) error {
-	if containsCRLF(att.Filename) || containsCRLF(att.ContentType) || containsCRLF(att.ContentID) {
-		return errors.New("gosmtp: attachment metadata must not contain CR or LF")
+	if containsControlChar(att.Filename) || containsControlChar(att.ContentType) || containsControlChar(att.ContentID) {
+		return fmt.Errorf("%w: %w: attachment metadata must not contain control characters", ErrInvalidAttachment, ErrHeaderInjection)
 	}
 	if strings.TrimSpace(att.Filename) == "" {
-		return errors.New("gosmtp: attachment filename is required")
+		return fmt.Errorf("%w: attachment filename is required", ErrInvalidAttachment)
 	}
 	ct := strings.TrimSpace(att.ContentType)
 	if ct == "" {
@@ -398,19 +680,31 @@ func writeAttachmentPart(mw *multipart.Writer, att Attachment) error {
 
 	mediaType, params, err := mime.ParseMediaType(ct)
 	if err != nil {
-		mediaType = ct
-		params = make(map[string]string)
-	} else if params == nil {
+		return fmt.Errorf("%w: invalid attachment content type %q: %w", ErrInvalidAttachment, ct, err)
+	}
+	if params == nil {
 		params = make(map[string]string)
 	}
 	params["name"] = att.Filename
 
+	formattedCT := mime.FormatMediaType(mediaType, params)
+	if formattedCT == "" {
+		return fmt.Errorf("%w: failed to format attachment content type %q", ErrInvalidAttachment, ct)
+	}
+	formattedDisp := mime.FormatMediaType(disposition, map[string]string{"filename": att.Filename})
+	if formattedDisp == "" {
+		return fmt.Errorf("%w: failed to format attachment disposition for %q", ErrInvalidAttachment, att.Filename)
+	}
+
 	h := make(textproto.MIMEHeader)
-	h.Set("Content-Type", mime.FormatMediaType(mediaType, params))
+	h.Set("Content-Type", formattedCT)
 	h.Set("Content-Transfer-Encoding", "base64")
-	h.Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": att.Filename}))
+	h.Set("Content-Disposition", formattedDisp)
 	if att.Inline && strings.TrimSpace(att.ContentID) != "" {
-		cid := strings.Trim(strings.TrimSpace(att.ContentID), "<>")
+		cid := strings.TrimSpace(strings.Trim(strings.TrimSpace(att.ContentID), "<>"))
+		if cid == "" || strings.ContainsAny(cid, " \t<>") {
+			return fmt.Errorf("%w: invalid attachment content ID %q", ErrInvalidAttachment, att.ContentID)
+		}
 		h.Set("Content-ID", fmt.Sprintf("<%s>", cid))
 	}
 
@@ -429,14 +723,68 @@ func writeHeader(buf *bytes.Buffer, key, value string) {
 	buf.WriteString("\r\n")
 }
 
-func encodeHeaderSubject(subject string, encoding Encoding, charset string) string {
-	if subject == "" {
+// encodeHeaderValue encodes a Go UTF-8 string using RFC 2047 UTF-8 Q- or B-encoding.
+func encodeHeaderValue(val string, encoding Encoding) string {
+	if val == "" {
 		return ""
 	}
 	if encoding == EncodingBase64 {
-		return mime.BEncoding.Encode(charset, subject)
+		return mime.BEncoding.Encode("utf-8", val)
 	}
-	return mime.QEncoding.Encode(charset, subject)
+	return mime.QEncoding.Encode("utf-8", val)
+}
+
+func encodeHeaderSubject(subject string, encoding Encoding) string {
+	if subject == "" {
+		return ""
+	}
+	encoded := encodeHeaderValue(subject, encoding)
+	if len(encoded) > 900 && !hasNonASCII(encoded) {
+		return foldLongASCIIHeader(encoded, 76)
+	}
+	return encoded
+}
+
+// foldLongASCIIHeader folds a long pure-ASCII header value on spaces per RFC 5322,
+// or chunks long spaceless tokens using RFC 2047 UTF-8 encoding.
+func foldLongASCIIHeader(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	var out strings.Builder
+	lineLen := 0
+	words := strings.Split(s, " ")
+	for idx, w := range words {
+		if idx > 0 {
+			if lineLen+1+len(w) > maxLen {
+				out.WriteString("\r\n ")
+				lineLen = 1
+			} else {
+				out.WriteByte(' ')
+				lineLen++
+			}
+		}
+		if len(w) > maxLen {
+			// Spaceless long token: encode chunk-by-chunk in base64 RFC 2047 so every line <= 76 bytes.
+			const rawChunk = 36
+			for off := 0; off < len(w); off += rawChunk {
+				end := off + rawChunk
+				if end > len(w) {
+					end = len(w)
+				}
+				if off > 0 {
+					out.WriteString("\r\n ")
+				}
+				word := "=?utf-8?b?" + base64.StdEncoding.EncodeToString([]byte(w[off:end])) + "?="
+				out.WriteString(word)
+				lineLen = len(word) + 1
+			}
+			continue
+		}
+		out.WriteString(w)
+		lineLen += len(w)
+	}
+	return out.String()
 }
 
 func encodeBody(data []byte, encoding Encoding) ([]byte, error) {
@@ -462,7 +810,7 @@ func encodeBody(data []byte, encoding Encoding) ([]byte, error) {
 	case Encoding7Bit:
 		for _, b := range data {
 			if b > 127 {
-				return nil, errors.New("gosmtp: 7bit encoding cannot represent non-ASCII bytes")
+				return nil, fmt.Errorf("%w: 7bit encoding cannot represent non-ASCII bytes", ErrInvalidEncoding)
 			}
 		}
 		normalized := normalizeCRLFBytes(data)
@@ -471,7 +819,7 @@ func encodeBody(data []byte, encoding Encoding) ([]byte, error) {
 		}
 		return normalized, nil
 	default:
-		return nil, fmt.Errorf("gosmtp: unsupported encoding %q", encoding)
+		return nil, fmt.Errorf("%w: %q", ErrInvalidEncoding, encoding)
 	}
 }
 
@@ -480,7 +828,7 @@ func validateLineLengths(data []byte, maxLen int) error {
 	for i := 0; i < len(data); i++ {
 		if data[i] == '\r' || data[i] == '\n' {
 			if i-lineStart > maxLen {
-				return fmt.Errorf("gosmtp: line length %d exceeds RFC 5322 limit of %d bytes", i-lineStart, maxLen)
+				return fmt.Errorf("%w: line length %d exceeds RFC 5322 limit of %d bytes", ErrLineTooLong, i-lineStart, maxLen)
 			}
 			if data[i] == '\r' && i+1 < len(data) && data[i+1] == '\n' {
 				i++
@@ -489,7 +837,7 @@ func validateLineLengths(data []byte, maxLen int) error {
 		}
 	}
 	if len(data)-lineStart > maxLen {
-		return fmt.Errorf("gosmtp: line length %d exceeds RFC 5322 limit of %d bytes", len(data)-lineStart, maxLen)
+		return fmt.Errorf("%w: line length %d exceeds RFC 5322 limit of %d bytes", ErrLineTooLong, len(data)-lineStart, maxLen)
 	}
 	return nil
 }
@@ -516,10 +864,17 @@ func normalizeCRLFBytes(data []byte) []byte {
 	var buf bytes.Buffer
 	buf.Grow(len(data))
 	for i := 0; i < len(data); i++ {
-		if data[i] == '\n' && (i == 0 || data[i-1] != '\r') {
-			buf.WriteByte('\r')
+		switch data[i] {
+		case '\r':
+			buf.WriteString("\r\n")
+			if i+1 < len(data) && data[i+1] == '\n' {
+				i++
+			}
+		case '\n':
+			buf.WriteString("\r\n")
+		default:
+			buf.WriteByte(data[i])
 		}
-		buf.WriteByte(data[i])
 	}
 	return buf.Bytes()
 }
